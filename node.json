@@ -360,6 +360,24 @@
             "default": 120
         },
         {
+            "title": "Verschluss per PJLink steuern (zu beim Einschalten und vor dem Standby)",
+            "name": "verschluss",
+            "type": "boolean",
+            "default": true
+        },
+        {
+            "title": "Verschluss so viele Sekunden vor Showbeginn oeffnen",
+            "name": "verschluss_vor",
+            "type": "integer",
+            "default": 2
+        },
+        {
+            "title": "Verschluss so viele Sekunden nach Fensterende schliessen (laenger als Ausblendung bzw. Outro!)",
+            "name": "verschluss_nach",
+            "type": "integer",
+            "default": 5
+        },
+        {
             "title": "HDMI-CEC verwenden (tv on / tv off)",
             "name": "cec",
             "type": "boolean",
@@ -479,6 +497,6 @@
         }
     ],
     "permissions": {
-        "network": "PJLink: Beamer im lokalen Netz ein- und ausschalten (TCP-Port 4352)"
+        "network": "PJLink: Beamer und Verschluss im lokalen Netz schalten (TCP-Port 4352)"
     }
 }

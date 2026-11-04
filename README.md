@@ -12,9 +12,11 @@ Stand: 26.09.2026 · Entwurf, noch nicht auf dem Gerät getestet
 
 | Zeitpunkt (Beispiel Abend) | Was passiert |
 |---|---|
-| 16:44:00 | Beamer einschalten (Vorlauf 60 s). Das Bild ist noch schwarz. |
+| 16:44:00 | Beamer einschalten (Vorlauf 60 s). Der Verschluss bleibt zu. |
+| 16:44:58 | Verschluss öffnen, sobald der Beamer bereit ist |
 | 16:45:00 | Intro startet, danach der Loop |
 | 22:00:00 | Outro startet |
+| 22:00:05 | Verschluss schliessen |
 | 22:02:00 | Beamer geht in den Standby (Nachlauf 120 s) |
 
 ## Dateien
@@ -46,6 +48,8 @@ Aufgabenteilung: Nur der Dienst kennt Datum und Uhrzeit. Er meldet dem Node jede
 
 **Beamer ein/aus**
 - *Vorlauf / Nachlauf* in Sekunden. Der Nachlauf muss länger sein als das Outro, bei Loop-Länge > 0 zusätzlich plus eine Loop-Länge.
+- *Verschluss:* Der Dienst schliesst den Verschluss per PJLink (`%1AVMT 31`) und öffnet ihn erst, wenn der Beamer den Zustand EIN meldet (`%1AVMT 30`). Vor dem Standby wird er zuerst geschlossen. Im Dauerbetrieb und beim Einmessen ist er offen. Fehlt die PJLink-Verbindung, wird der Verschluss nicht geschaltet.
+- *Verschluss-Zeiten:* Öffnen 2 s vor Showbeginn, Schliessen 5 s nach Fensterende. Diese 5 s passen ohne Outro. Kommt ein Outro dazu, muss der Wert länger als das Outro sein, bei Loop-Länge > 0 zusätzlich plus eine Loop-Länge.
 - *HDMI-CEC:* Der Dienst sendet `tv on` / `tv off`.
 - *PJLink:* IP-Adresse und Passwort des Beamers. Der Dienst fragt alle 30 s den Zustand ab und korrigiert ihn bei Bedarf. So wird ein verpasster Befehl, etwa nach einem Stromunterbruch, nachgeholt.
 - Beides gleichzeitig ist möglich und empfohlen, weil es doppelt absichert.
@@ -74,6 +78,10 @@ Aufgabenteilung: Nur der Dienst kennt Datum und Uhrzeit. Er meldet dem Node jede
 
 Der bisherige «Kerzen Loop Player» bleibt unverändert und kann parallel weiterlaufen, zum Beispiel am Samsung-Testbildschirm.
 
+## Verschluss beim Start
+
+Unter [PROJEKTOR EINST.] → [VERSCHLUSS EINSTELLUNGEN] → [BEIM STARTVORGANG] sollte zuerst [AUS] bleiben. Der Dienst kann den Verschluss erst schliessen, wenn der Beamer Befehle annimmt. Erst wenn der Ablauf zuverlässig läuft, auf [EIN] stellen. Dann bleibt das Bild auch beim Aufwärmen dunkel, ohne PJLink öffnet der Verschluss aber nicht mehr.
+
 ## Testen im Herbst
 
 1. **Ablauf:** Betriebsart *Automatik*. Das Datum «K1 ab» auf heute setzen, «Letzter Showtag» ebenfalls auf heute und ein Zeitfenster auf die nächsten 5 Minuten. Beobachten: Einschalten nach dem Vorlauf, Intro, Loop, Outro zur Endzeit, Standby nach dem Nachlauf.
@@ -87,5 +95,6 @@ Der bisherige «Kerzen Loop Player» bleibt unverändert und kann parallel weite
 - [ ] `paused = true` und `:start()` beim Vorladen des Loops. Sonst gibt es beim Übergang vom Intro zum Loop eine kleine Lücke.
 - [ ] Wie verhält sich `tv off` am Beamer: Geht er in den Standby oder wird nur das Bild schwarz?
 - [ ] PJLink-Verbindung vom Pi zum Beamer (IP-Adresse, Passwort, Bereitschaftsmodus NORMAL)
+- [ ] Verschluss per `%1AVMT` am Gerät: Schliesst und öffnet er, und nimmt der Beamer den Befehl schon beim Aufwärmen an?
 - [ ] Systemzeit nach einem Neustart ohne Internet: Ohne NTP bleibt der Beamer aus, bis die Zeit stimmt.
 - [ ] Zwei Pi (West- und Ostseite): Beide Setups brauchen dieselben Kalenderwerte. Die Filme und die Eckenwerte sind je Seite eigene.
