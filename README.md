@@ -12,10 +12,11 @@ Stand: 26.09.2026 · Entwurf, noch nicht auf dem Gerät getestet
 
 | Zeitpunkt (Beispiel Abend) | Was passiert |
 |---|---|
-| 16:44:00 | Beamer einschalten (Vorlauf 60 s). Das Bild ist noch schwarz. |
-| 16:45:00 | Intro startet, danach der Loop |
+| 16:44:00 | Shutter zu, Beamer einschalten (Vorlauf 60 s). Er wärmt hinter geschlossenem Shutter auf. |
+| 16:45:00 | Sobald der Beamer bereit ist: Shutter öffnen, 1 s warten, dann startet das Intro, danach der Loop |
 | 22:00:00 | Outro startet |
-| 22:02:00 | Beamer geht in den Standby (Nachlauf 120 s) |
+| 22:00:22 | Shutter zu (Outro-Dauer 20 s + 2 s Reserve) |
+| 22:02:00 | Beamer geht in den Standby (Nachlauf 120 s), der Shutter bleibt zu |
 
 ## Dateien
 
@@ -49,6 +50,13 @@ Aufgabenteilung: Nur der Dienst kennt Datum und Uhrzeit. Er meldet dem Node jede
 - *HDMI-CEC:* Der Dienst sendet `tv on` / `tv off`.
 - *PJLink:* IP-Adresse und Passwort des Beamers. Der Dienst fragt alle 30 s den Zustand ab und korrigiert ihn bei Bedarf. So wird ein verpasster Befehl, etwa nach einem Stromunterbruch, nachgeholt.
 - Beides gleichzeitig ist möglich und empfohlen, weil es doppelt absichert.
+
+**Shutter (nur mit PJLink)**
+- *Shutter über PJLink steuern:* Beim Hochfahren bleibt der Shutter zu (`%1AVMT 31`). Der Film wird erst freigegeben, wenn der Beamer bereit ist (`%1POWR ?` = 1) und der Shutter offen ist (`%1AVMT 30`, bestätigt mit `%1AVMT ?`).
+- *Outro-Dauer:* So lange bleibt der Shutter nach Fensterende offen, plus 2 s Reserve. Bei Loop-Länge > 0 kommt eine Loop-Länge dazu. Danach schliesst der Shutter, und der Beamer geht frühestens 3 s später in den Standby.
+- *Wartezeit bis Filmstart:* Pause zwischen Shutter offen und Filmstart (Standard 1 s).
+- *Film spätestens nach … s starten:* Sicherheitsnetz. Kann der Shutter nicht bestätigt werden, etwa weil PJLink nicht antwortet, startet der Film trotzdem und im Protokoll steht eine Warnung.
+- Am Beamer **[VERSCHLUSS EINSTELLUNGEN] → [BEIM STARTVORGANG] = [GESCHLOSSEN]** setzen. Während des Aufwärmens nimmt der Beamer PJLink-Befehle oft noch nicht an; ohne diese Einstellung kann dann kurz Licht austreten.
 
 ## Einstellungen am Panasonic PT-VMZ62 (aus dem Handbuch)
 
@@ -87,5 +95,6 @@ Der bisherige «Kerzen Loop Player» bleibt unverändert und kann parallel weite
 - [ ] `paused = true` und `:start()` beim Vorladen des Loops. Sonst gibt es beim Übergang vom Intro zum Loop eine kleine Lücke.
 - [ ] Wie verhält sich `tv off` am Beamer: Geht er in den Standby oder wird nur das Bild schwarz?
 - [ ] PJLink-Verbindung vom Pi zum Beamer (IP-Adresse, Passwort, Bereitschaftsmodus NORMAL)
+- [ ] Shutter: Hochfahren ohne Lichtaustritt, Öffnen vor dem Intro, Schliessen nach dem Outro, dann Standby
 - [ ] Systemzeit nach einem Neustart ohne Internet: Ohne NTP bleibt der Beamer aus, bis die Zeit stimmt.
 - [ ] Zwei Pi (West- und Ostseite): Beide Setups brauchen dieselben Kalenderwerte. Die Filme und die Eckenwerte sind je Seite eigene.

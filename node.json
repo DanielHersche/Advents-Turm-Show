@@ -354,8 +354,32 @@
             "default": 60
         },
         {
-            "title": "Nachlauf: Beamer so viele Sekunden nach Fensterende in Standby (laenger als Outro!)",
+            "title": "Nachlauf: Beamer so viele Sekunden nach Fensterende in Standby (fruehestens 3 s nach Shutter zu)",
             "name": "nachlauf",
+            "type": "integer",
+            "default": 120
+        },
+        {
+            "title": "Shutter ueber PJLink steuern (zu beim Hochfahren und vor dem Standby)",
+            "name": "shutter",
+            "type": "boolean",
+            "default": true
+        },
+        {
+            "title": "Outro-Dauer in Sekunden (so lange nach Fensterende bleibt der Shutter offen, +2 s Reserve)",
+            "name": "outro_len",
+            "type": "integer",
+            "default": 20
+        },
+        {
+            "title": "Wartezeit nach Shutter offen bis Filmstart (Sekunden)",
+            "name": "shutter_wait",
+            "type": "float",
+            "default": 1.0
+        },
+        {
+            "title": "Film spaetestens nach so vielen Sekunden starten, auch ohne Shutter-Bestaetigung",
+            "name": "start_timeout",
             "type": "integer",
             "default": 120
         },

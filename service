@@ -5,12 +5,16 @@
 # Entscheidet anhand von Datum und Uhrzeit:
 #   - welcher Kerzen-Satz (K1..K4) laeuft und ob gerade Show ist -> Meldung an node.lua
 #   - ob der Beamer an oder im Standby sein soll -> HDMI-CEC ("tv on/off") und/oder PJLink ueber LAN
+#   - ob der Shutter offen oder zu sein soll -> PJLink %1AVMT 30 (offen) / %1AVMT 31 (zu)
 #
-# Zeitlicher Ablauf je Zeitfenster (Beispiel Abend 16:45-22:00, Vorlauf 60 s, Nachlauf 120 s):
-#   16:44:00  Beamer aus dem Standby holen (Bild schwarz)
-#   16:45:00  Intro startet, danach Loop
+# Zeitlicher Ablauf je Zeitfenster (Beispiel Abend 16:45-22:00, Vorlauf 60 s, Outro 20 s, Nachlauf 120 s):
+#   16:44:00  Shutter zu, Beamer aus dem Standby holen, Beamer waermt hinter geschlossenem Shutter auf
+#   16:45:00  sobald der Beamer bereit ist: Shutter oeffnen, kurz warten, dann Film freigeben (Intro, Loop)
 #   22:00:00  Outro startet (bzw. am naechsten Loop-Ende, siehe node.lua)
-#   22:02:00  Beamer in den Standby
+#   22:00:22  Shutter zu (Outro-Dauer + 2 s Reserve)
+#   22:02:00  Beamer in den Standby (Shutter bleibt zu)
+#
+# Laeuft unter Python 2.7 (info-beamer), ist aber auch mit Python 3 lauffaehig (fuer Tests am PC).
 import os, sys, json, time, socket, hashlib
 from datetime import datetime, timedelta, date
 
@@ -20,6 +24,10 @@ except Exception:
     pytz = None
 
 SET_KEYS = ("k1_start", "k2_start", "k3_start", "k4_start")
+SHUTTER_MARGIN = 2        # Sekunden Reserve nach dem Outro, bevor der Shutter schliesst
+MIN_CLOSED_BEFORE_OFF = 3 # Shutter mindestens so lange zu, bevor Standby gesendet wird
+POLL_SLOW = 30            # Beamer-Abfrage, wenn alles stimmt
+POLL_FAST = 2             # Beamer-Abfrage, solange der Sollzustand noch nicht erreicht ist
 
 
 def log(msg):
@@ -34,6 +42,14 @@ def load_config():
     except Exception as err:
         log("config.json nicht lesbar: %s" % (err,))
         return {}
+
+
+def num(config, key, default):
+    try:
+        v = config.get(key, default)
+        return float(default if v in (None, "") else v)
+    except Exception:
+        return float(default)
 
 
 # --- Hilfsfunktionen fuer Datum und Zeit ------------------------------------
@@ -112,8 +128,17 @@ def windows(config):
     return result
 
 
+def shutter_close_delay(config):
+    """Sekunden nach Fensterende, bis der Shutter schliesst: Outro-Dauer (+ Loop-Laenge) + Reserve."""
+    delay = max(0.0, num(config, "outro_len", 20)) + SHUTTER_MARGIN
+    loop_len = num(config, "loop_length", 0)
+    if loop_len > 0:
+        delay += loop_len   # Outro beginnt erst am naechsten Loop-Ende
+    return int(round(delay))
+
+
 def plan(config, now):
-    """-> (prog, beamer_an, beschreibung)
+    """-> (prog, beamer_an, shutter_offen, beschreibung)
     prog 0 = keine Show, 1..4 = Show mit Satz K1..K4"""
     betrieb = config.get("betrieb", "auto")
     anzeige = config.get("anzeige", "play")
@@ -124,41 +149,55 @@ def plan(config, now):
 
     # "Beamer immer im Standby" hat Vorrang vor allem anderen, auch vor dem Einmessen
     if betrieb == "aus":
-        return 0, False, "Beamer immer im Standby"
+        return 0, False, False, "Beamer immer im Standby"
     if anzeige != "play":
-        return test_set, True, "Einmessen (%s), Satz K%d" % (anzeige, test_set)
+        return test_set, True, True, "Einmessen (%s), Satz K%d" % (anzeige, test_set)
     if betrieb == "an":
-        return test_set, True, "Dauerbetrieb, Satz K%d" % test_set
+        return test_set, True, True, "Dauerbetrieb, Satz K%d" % test_set
 
-    vor = int(config.get("vorlauf", 60) or 0)
-    nach = int(config.get("nachlauf", 120) or 0)
+    vor = int(num(config, "vorlauf", 60))
+    nach = int(num(config, "nachlauf", 120))
+    close = shutter_close_delay(config)
     sec = now.hour * 3600 + now.minute * 60 + now.second
     n = active_set(config, now.date())
-    prog, beamer = 0, False
+    prog, beamer, shutter = 0, False, False
     if n:
         for a, b in windows(config):
             if a <= sec < b:
                 prog = n
-            if a - vor <= sec < b + nach:
+            if a <= sec < b + close:
+                shutter = True
+            # Standby erst, wenn der Shutter schon eine Weile zu ist
+            if a - vor <= sec < max(b + nach, b + close + MIN_CLOSED_BEFORE_OFF):
                 beamer = True
     if prog:
         text = "Show K%d" % prog
+    elif shutter:
+        text = "Outro (Shutter offen)"
     elif beamer:
-        text = "Vor-/Nachlauf (Beamer an, Bild schwarz)"
+        text = "Vor-/Nachlauf (Beamer an, Shutter zu)"
     elif n:
         text = "Showtag K%d, ausserhalb der Zeitfenster" % n
     else:
         text = "kein Showtag"
-    return prog, beamer, text
+    return prog, beamer, shutter, text
 
 
 # --- Ausgaenge ---------------------------------------------------------------
+
+def _b(s):
+    return s if isinstance(s, bytes) else s.encode("latin-1")
+
+
+def _s(b):
+    return b if isinstance(b, str) else b.decode("latin-1")
+
 
 def syncer(cmd):
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.connect(os.getenv("SYNCER_SOCKET", "/tmp/syncer"))
-        s.send(cmd + "\n")
+        s.send(_b(cmd + "\n"))
         s.close()
     except Exception as err:
         log("Befehl '%s' fehlgeschlagen: %s" % (cmd, err))
@@ -169,7 +208,7 @@ udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
 def node_send(key, value):
     try:
-        udp.sendto("%s/%s:%s" % (os.getenv("NODE", "root"), key, value),
+        udp.sendto(_b("%s/%s:%s" % (os.getenv("NODE", "root"), key, value)),
                    ("127.0.0.1", 4444))
     except Exception as err:
         log("Senden an Node fehlgeschlagen: %s" % (err,))
@@ -181,21 +220,21 @@ def _readline(s):
         chunk = s.recv(256)
         if not chunk:
             break
-        buf += chunk
+        buf += _s(chunk)
     return buf.strip()
 
 
 def pjlink(ip, password, cmd):
     """Einen PJLink-Befehl senden (Port 4352), Antwort zurueckgeben."""
-    s = socket.create_connection((ip, 4352), timeout=5)
+    s = socket.create_connection((ip, int(os.getenv("PJLINK_PORT", "4352"))), timeout=5)
     try:
         greet = _readline(s)
         prefix = ""
         if greet.startswith("PJLINK 1"):
-            prefix = hashlib.md5(greet.split()[2] + (password or "")).hexdigest()
+            prefix = hashlib.md5(_b(greet.split()[2] + (password or ""))).hexdigest()
         elif not greet.startswith("PJLINK 0"):
             raise Exception("unerwartete Begruessung: %r" % greet)
-        s.sendall(prefix + cmd + "\r")
+        s.sendall(_b(prefix + cmd + "\r"))
         answer = _readline(s)
         if answer.startswith("PJLINK ERRA"):
             raise Exception("PJLink-Passwort falsch")
@@ -207,38 +246,109 @@ def pjlink(ip, password, cmd):
 POWR_TEXT = {"0": "Standby", "1": "EIN", "2": "kuehlt ab", "3": "waermt auf",
              "ERR1": "unbekannter Befehl", "ERR2": "ungueltiger Parameter",
              "ERR3": "gerade nicht moeglich", "ERR4": "Beamer-Fehler", "OK": "OK"}
-
-last_pj_status = [None]
-warned_no_ip = [False]
+AVMT_TEXT = {"30": "offen", "31": "zu", "11": "zu (nur Bild)", "10": "offen",
+             "21": "offen (nur Ton aus)", "20": "offen"}
+SHUTTER_CLOSED = ("31", "11")
+SHUTTER_OPEN = ("30", "10", "20", "21")
 
 
 def pjlink_value(answer):
     return answer.split("=", 1)[-1] if "=" in answer else answer
 
 
-def pjlink_ensure(config, want_on, force_log=False):
-    """Wie im Kerzen Loop Player: Zustand abfragen, bei Bedarf %1POWR 1 / %1POWR 0 senden."""
-    ip = str(config.get("pjlink_ip", "") or "").strip()
-    if not ip:
-        if not warned_no_ip[0]:
-            log("PJLink: keine IP-Adresse eingetragen - nur CEC aktiv, echter Standby nicht moeglich")
-            warned_no_ip[0] = True
-        return
-    warned_no_ip[0] = False
-    pw = str(config.get("pjlink_pw", "") or "")
-    try:
-        status = pjlink_value(pjlink(ip, pw, "%1POWR ?"))
-        if status != last_pj_status[0] or force_log:
-            log("PJLink %s: Zustand %s (%s)" % (ip, status, POWR_TEXT.get(status, "?")))
-            last_pj_status[0] = status
-        if want_on and status == "0":
-            r = pjlink_value(pjlink(ip, pw, "%1POWR 1"))
-            log("PJLink: Einschalten gesendet -> %s (%s)" % (r, POWR_TEXT.get(r, "?")))
-        elif not want_on and status in ("1", "3"):
-            r = pjlink_value(pjlink(ip, pw, "%1POWR 0"))
-            log("PJLink: Standby gesendet -> %s (%s)" % (r, POWR_TEXT.get(r, "?")))
-    except Exception as err:
-        log("PJLink %s nicht erreichbar: %s" % (ip, err))
+class Beamer(object):
+    """Haelt den Beamer per PJLink im Sollzustand (Strom + Shutter) und merkt sich den Istzustand."""
+
+    def __init__(self):
+        self.power = None       # letzter gelesener POWR-Wert
+        self.avmt = None        # letzter gelesener AVMT-Wert
+        self.warned_no_ip = False
+
+    def reset(self):
+        self.power = self.avmt = None
+
+    def _cmd(self, ip, pw, cmd):
+        return pjlink_value(pjlink(ip, pw, cmd))
+
+    def ensure(self, config, want_on, want_open, use_shutter, force_log=False):
+        """Gibt True zurueck, wenn der Sollzustand erreicht ist."""
+        ip = str(config.get("pjlink_ip", "") or "").strip()
+        if not ip:
+            if not self.warned_no_ip:
+                log("PJLink: keine IP-Adresse eingetragen - nur CEC aktiv, kein Standby und kein Shutter moeglich")
+                self.warned_no_ip = True
+            self.reset()
+            return True
+        self.warned_no_ip = False
+        pw = str(config.get("pjlink_pw", "") or "")
+        try:
+            power = self._cmd(ip, pw, "%1POWR ?")
+            if power != self.power or force_log:
+                log("PJLink %s: Strom %s (%s)" % (ip, power, POWR_TEXT.get(power, "?")))
+            self.power = power
+
+            avmt = None
+            if use_shutter and power in ("1", "3"):
+                avmt = self._cmd(ip, pw, "%1AVMT ?")
+                if avmt != self.avmt and power == "1":
+                    log("PJLink %s: Shutter %s (%s)" % (ip, avmt, AVMT_TEXT.get(avmt, "?")))
+            self.avmt = avmt
+
+            if not want_on:
+                if power in ("1", "3"):
+                    # Zuerst Shutter zu, dann Standby
+                    if use_shutter and power == "1" and avmt not in SHUTTER_CLOSED:
+                        r = self._cmd(ip, pw, "%1AVMT 31")
+                        log("PJLink: Shutter schliessen vor Standby -> %s" % (POWR_TEXT.get(r, r),))
+                        time.sleep(1)
+                    r = self._cmd(ip, pw, "%1POWR 0")
+                    log("PJLink: Standby gesendet -> %s (%s)" % (r, POWR_TEXT.get(r, "?")))
+                    return False
+                return True     # 0 = Standby, 2 = kuehlt ab: passt
+
+            # Beamer soll an sein
+            if power == "0":
+                if use_shutter:
+                    # Wird im Standby meist abgelehnt (ERR3); schadet nicht, falls der Beamer es annimmt
+                    try:
+                        self._cmd(ip, pw, "%1AVMT 31")
+                    except Exception:
+                        pass
+                r = self._cmd(ip, pw, "%1POWR 1")
+                log("PJLink: Einschalten gesendet -> %s (%s)" % (r, POWR_TEXT.get(r, "?")))
+                return False
+            if power == "2":
+                return False    # kuehlt noch ab, danach erneut einschalten
+            if not use_shutter:
+                return power == "1"
+
+            if power == "3":
+                # Waehrend des Aufwaermens moeglichst frueh schliessen (oft erst ab Zustand 1 moeglich)
+                if avmt not in SHUTTER_CLOSED:
+                    self._cmd(ip, pw, "%1AVMT 31")
+                return False
+
+            if power == "1":
+                if want_open and avmt not in SHUTTER_OPEN:
+                    r = self._cmd(ip, pw, "%1AVMT 30")
+                    log("PJLink: Shutter oeffnen -> %s" % (POWR_TEXT.get(r, r),))
+                    self.avmt = self._cmd(ip, pw, "%1AVMT ?")
+                    log("PJLink %s: Shutter %s (%s)" % (ip, self.avmt, AVMT_TEXT.get(self.avmt, "?")))
+                elif not want_open and avmt not in SHUTTER_CLOSED:
+                    r = self._cmd(ip, pw, "%1AVMT 31")
+                    log("PJLink: Shutter schliessen -> %s" % (POWR_TEXT.get(r, r),))
+                    self.avmt = self._cmd(ip, pw, "%1AVMT ?")
+                    log("PJLink %s: Shutter %s (%s)" % (ip, self.avmt, AVMT_TEXT.get(self.avmt, "?")))
+                ok = self.avmt in (SHUTTER_OPEN if want_open else SHUTTER_CLOSED)
+                return ok
+            return False
+        except Exception as err:
+            log("PJLink %s nicht erreichbar: %s" % (ip, err))
+            self.reset()
+            return False
+
+    def ready_and_open(self):
+        return self.power == "1" and self.avmt in SHUTTER_OPEN
 
 
 # --- Hauptschleife -----------------------------------------------------------
@@ -250,44 +360,98 @@ def main():
         node_send("prog", 0)
         time.sleep(5)
 
-    last = (None, None)
+    beamer = Beamer()
+    last = (None, None, None)
     last_cfg = None
     last_cec = 0
     last_pjlink = 0
+    pj_ok = False
+    gate_since = None      # seit wann die Show laufen sollte, der Film aber noch wartet
+    released_at = None     # ab wann der Film freigegeben ist (Shutter offen + Wartezeit)
+    sent_prog = None
+
     while True:
         config = load_config()
         now = local_now(config)
-        prog, beamer_on, text = plan(config, now)
-        node_send("prog", prog)
+        prog, beamer_on, shutter_open, text = plan(config, now)
 
         use_cec = config.get("cec", True)
+        has_pj = bool(str(config.get("pjlink_ip", "") or "").strip())
+        use_shutter = has_pj and config.get("shutter", True)
         cfg_key = (use_cec, config.get("pjlink_ip"), config.get("pjlink_pw"),
-                   config.get("betrieb"), config.get("anzeige"))
+                   config.get("betrieb"), config.get("anzeige"), use_shutter)
         cfg_changed = cfg_key != last_cfg
 
-        changed = (prog, beamer_on) != last
+        changed = (prog, beamer_on, shutter_open) != last
         if changed or cfg_changed:
-            log("%s -> %s | Beamer soll %s sein | CEC %s, PJLink %s" % (
+            log("%s -> %s | Beamer soll %s sein, Shutter %s | CEC %s, PJLink %s" % (
                 now.strftime("%Y-%m-%d %H:%M:%S"), text,
                 "EIN" if beamer_on else "STANDBY",
+                ("offen" if shutter_open else "zu") if use_shutter else "-",
                 "ja" if use_cec else "nein",
                 str(config.get("pjlink_ip") or "").strip() or "keine IP"))
 
         beamer_changed = beamer_on != last[1]
-        if use_cec and (beamer_changed or cfg_changed or time.time() - last_cec > 600):
-            syncer("tv on" if beamer_on else "tv off")
-            log("CEC: '%s' gesendet" % ("tv on" if beamer_on else "tv off"))
+        cec_due = use_cec and (beamer_changed or cfg_changed or time.time() - last_cec > 600)
+        # Einschalten: zuerst das HDMI-Signal. Ausschalten: erst nach Shutter zu und Standby (siehe unten)
+        if cec_due and beamer_on:
+            syncer("tv on")
+            log("CEC: 'tv on' gesendet")
             last_cec = time.time()
         elif not use_cec and cfg_changed and last_cfg is not None and last_cfg[0]:
             # CEC wurde abgewaehlt: HDMI-Signal wieder einschalten, damit nur PJLink wirkt
             syncer("tv on")
-        if beamer_changed or cfg_changed or time.time() - last_pjlink > 30:
-            pjlink_ensure(config, beamer_on, force_log=beamer_changed)
+
+        if has_pj and not use_shutter and last_cfg is not None and last_cfg[5]:
+            # Shutter-Steuerung wurde abgewaehlt: Shutter einmal oeffnen, damit er nicht zu bleibt
+            try:
+                r = pjlink_value(pjlink(str(config.get("pjlink_ip")).strip(),
+                                        str(config.get("pjlink_pw", "") or ""), "%1AVMT 30"))
+                log("PJLink: Shutter-Steuerung aus, Shutter oeffnen -> %s" % (r,))
+            except Exception as err:
+                log("PJLink: Shutter nicht oeffenbar: %s" % (err,))
+
+        # Beamer: im Normalfall alle 30 s, solange der Sollzustand fehlt alle 2 s
+        poll = POLL_FAST if not pj_ok else POLL_SLOW
+        if changed or cfg_changed or time.time() - last_pjlink >= poll:
+            pj_ok = beamer.ensure(config, beamer_on, shutter_open, use_shutter,
+                                  force_log=beamer_changed)
             last_pjlink = time.time()
 
-        last = (prog, beamer_on)
+        if cec_due and not beamer_on:
+            syncer("tv off")
+            log("CEC: 'tv off' gesendet")
+            last_cec = time.time()
+
+        # Film erst freigeben, wenn der Beamer bereit und der Shutter offen ist
+        out = prog
+        if prog and use_shutter:
+            if released_at is None:
+                if gate_since is None:
+                    gate_since = time.time()
+                    log("Warte auf Beamer bereit und Shutter offen, dann startet der Film")
+                if beamer.ready_and_open():
+                    released_at = time.time() + max(0.0, num(config, "shutter_wait", 1.0))
+                elif time.time() - gate_since > num(config, "start_timeout", 120):
+                    released_at = time.time()
+                    log("WARNUNG: Shutter nach %d s nicht als offen bestaetigt - Film startet trotzdem"
+                        % int(num(config, "start_timeout", 120)))
+            if released_at is None or time.time() < released_at:
+                out = 0
+        else:
+            gate_since = released_at = None
+        if prog == 0:
+            gate_since = released_at = None
+
+        if out != sent_prog:
+            if out:
+                log("Film freigegeben: Satz K%d" % out)
+            sent_prog = out
+        node_send("prog", out)
+
+        last = (prog, beamer_on, shutter_open)
         last_cfg = cfg_key
-        time.sleep(2)
+        time.sleep(0.5 if (released_at and time.time() < released_at) else 2)
 
 
 if __name__ == "__main__":
