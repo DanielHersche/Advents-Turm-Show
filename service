@@ -128,12 +128,23 @@ def windows(config):
     return result
 
 
-def shutter_close_delay(config):
-    """Sekunden nach Fensterende, bis der Shutter schliesst: Outro-Dauer (+ Loop-Laenge) + Reserve."""
-    delay = max(0.0, num(config, "outro_len", 20)) + SHUTTER_MARGIN
-    loop_len = num(config, "loop_length", 0)
-    if loop_len > 0:
-        delay += loop_len   # Outro beginnt erst am naechsten Loop-Ende
+def has_outro(config, n):
+    """Ist fuer Satz n ein Outro-Film hinterlegt? (empty.png = nicht gesetzt)"""
+    r = config.get("k%d_outro" % n)
+    return isinstance(r, dict) and r.get("type") == "video"
+
+
+def shutter_close_delay(config, n):
+    """Sekunden nach Fensterende, bis der Shutter schliesst.
+    Mit Outro: Outro-Dauer (+ Loop-Laenge, weil das Outro erst am Loop-Ende beginnt) + Reserve.
+    Ohne Outro: der Loop wird sofort ausgeblendet -> nur Ueberblendung + Reserve."""
+    if n and has_outro(config, n):
+        delay = max(0.0, num(config, "outro_len", 20)) + SHUTTER_MARGIN
+        loop_len = num(config, "loop_length", 0)
+        if loop_len > 0:
+            delay += loop_len
+    else:
+        delay = max(0.0, num(config, "fade", 1.0)) + SHUTTER_MARGIN
     return int(round(delay))
 
 
@@ -157,9 +168,9 @@ def plan(config, now):
 
     vor = int(num(config, "vorlauf", 60))
     nach = int(num(config, "nachlauf", 120))
-    close = shutter_close_delay(config)
     sec = now.hour * 3600 + now.minute * 60 + now.second
     n = active_set(config, now.date())
+    close = shutter_close_delay(config, n)
     prog, beamer, shutter = 0, False, False
     if n:
         for a, b in windows(config):

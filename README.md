@@ -53,7 +53,7 @@ Aufgabenteilung: Nur der Dienst kennt Datum und Uhrzeit. Er meldet dem Node jede
 
 **Shutter (nur mit PJLink)**
 - *Shutter über PJLink steuern:* Beim Hochfahren bleibt der Shutter zu (`%1AVMT 31`). Der Film wird erst freigegeben, wenn der Beamer bereit ist (`%1POWR ?` = 1) und der Shutter offen ist (`%1AVMT 30`, bestätigt mit `%1AVMT ?`).
-- *Outro-Dauer:* So lange bleibt der Shutter nach Fensterende offen, plus 2 s Reserve. Bei Loop-Länge > 0 kommt eine Loop-Länge dazu. Danach schliesst der Shutter, und der Beamer geht frühestens 3 s später in den Standby.
+- *Outro-Dauer:* Nur wenn für den Satz ein Outro-Film gesetzt ist: So lange bleibt der Shutter nach Fensterende offen, plus 2 s Reserve. Bei Loop-Länge > 0 kommt eine Loop-Länge dazu. Ohne Outro-Film schliesst der Shutter nach der Ausblendung plus 2 s (Standard 3 s). Danach schliesst der Shutter, und der Beamer geht frühestens 3 s später in den Standby.
 - *Wartezeit bis Filmstart:* Pause zwischen Shutter offen und Filmstart (Standard 1 s).
 - *Film spätestens nach … s starten:* Sicherheitsnetz. Kann der Shutter nicht bestätigt werden, etwa weil PJLink nicht antwortet, startet der Film trotzdem und im Protokoll steht eine Warnung.
 - Am Beamer **[VERSCHLUSS EINSTELLUNGEN] → [BEIM STARTVORGANG] = [GESCHLOSSEN]** setzen. Während des Aufwärmens nimmt der Beamer PJLink-Befehle oft noch nicht an; ohne diese Einstellung kann dann kurz Licht austreten.

@@ -366,7 +366,7 @@
             "default": true
         },
         {
-            "title": "Outro-Dauer in Sekunden (so lange nach Fensterende bleibt der Shutter offen, +2 s Reserve)",
+            "title": "Outro-Dauer in Sekunden (nur mit Outro-Film: so lange bleibt der Shutter nach Fensterende offen, +2 s)",
             "name": "outro_len",
             "type": "integer",
             "default": 20
