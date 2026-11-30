@@ -102,6 +102,12 @@
             "default": "2026-12-20"
         },
         {
+            "title": "Erste Show ab (Datum Zeit, z.B. 2026-12-01 19:15; leer = ab K1-Datum normal)",
+            "name": "first_show",
+            "type": "string",
+            "default": ""
+        },
+        {
             "title": "Letzter Showtag",
             "name": "end_date",
             "type": "string",

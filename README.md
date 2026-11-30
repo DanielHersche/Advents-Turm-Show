@@ -55,7 +55,7 @@ Voraussetzungen:
 - *Betriebsart:* Automatik (Kalender), Dauerbetrieb (Test, der gewählte Satz läuft sofort) oder Beamer immer im Standby
 - *Anzeige:* Betrieb oder die Einmess-Modi 1–3. In den Einmess-Modi ist der Beamer immer an.
 
-**Kalender:** Datum als `2026-12-01` oder `1.12.2026`, Zeit als `16:45` oder `21:59:30`. Die Endzeit ist der Zeitpunkt, an dem das Outro beginnt. Soll das Outro um 22:00 **fertig** sein, die Endzeit um die Outro-Länge früher setzen, zum Beispiel `21:59:40` bei 20 s Outro.
+**Kalender:** Datum als `2026-12-01` oder `1.12.2026`, Zeit als `16:45` oder `21:59:30`. *Erste Show ab* (z. B. `2026-12-01 19:15`): Vorher bleibt alles dunkel. Am Tag der ersten Show beginnt ein angeschnittenes Fenster genau zu dieser Zeit, mit Intro. Ab dem Folgetag gelten die normalen Zeiten. Die Endzeit ist der Zeitpunkt, an dem das Outro beginnt. Soll das Outro um 22:00 **fertig** sein, die Endzeit um die Outro-Länge früher setzen, zum Beispiel `21:59:40` bei 20 s Outro.
 
 **Filme:** Pro Satz Intro, Loop und Outro. Pflicht ist nur der Loop. Fehlt das Intro, wird der Loop eingeblendet. Fehlt das Outro, wird er ausgeblendet. Format wie bisher HEVC.
 

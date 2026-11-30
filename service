@@ -242,12 +242,38 @@ def active_set(config, day):
     return best
 
 
-def windows(config):
+def first_show(config):
+    """'2026-12-01 19:15' oder '1.12.2026 19:15' -> (date, Sekunden seit Mitternacht); leer = None."""
+    value = str(config.get("first_show", "") or "").strip()
+    if not value:
+        return None
+    parts = value.split()
+    d = parse_date(parts[0])
+    t = parse_hms(parts[1]) if len(parts) > 1 else 0
+    if d is None or t is None:
+        log("Erste Show ab: '%s' nicht lesbar, wird ignoriert (Format 2026-12-01 19:15)" % value)
+        return None
+    return d, t
+
+
+def windows(config, day):
+    """Zeitfenster (beginn, ende) in Sekunden seit Mitternacht fuer diesen Tag.
+    Vor 'Erste Show ab' gibt es keine Fenster; am Tag der ersten Show beginnt ein
+    angeschnittenes Fenster genau zur Zeit der ersten Show (mit Intro)."""
+    first = first_show(config)
     result = []
     for a_key, b_key in (("m_start", "m_end"), ("a_start", "a_end")):
         a, b = parse_hms(config.get(a_key)), parse_hms(config.get(b_key))
-        if a is not None and b is not None and b > a:
-            result.append((a, b))
+        if a is None or b is None or b <= a:
+            continue
+        if first:
+            if day < first[0]:
+                continue
+            if day == first[0]:
+                if b <= first[1]:
+                    continue
+                a = max(a, first[1])
+        result.append((a, b))
     return result
 
 
@@ -299,7 +325,7 @@ def plan(config, now):
     close = shutter_close_delay(config, n)
     prog, beamer, shutter, win = 0, False, False, None
     if n:
-        for a, b in windows(config):
+        for a, b in windows(config, now.date()):
             if a - max(vor, lead) <= sec < b + close:
                 prog, win = n, (a, b)
             if a - lead <= sec < b + close:
@@ -332,7 +358,7 @@ def near_edge(config, now):
     sec = now.hour * 3600 + now.minute * 60 + now.second
     vor = num(config, "vorlauf", 60)
     lead = SHUTTER_LEAD + max(0.0, num(config, "shutter_wait", 1.0))
-    for a, b in windows(config):
+    for a, b in windows(config, now.date()):
         for edge in (a - vor, a - lead, a, b):
             if -1 <= edge - sec <= NEAR_EDGE:
                 return True
