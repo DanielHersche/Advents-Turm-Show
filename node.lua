@@ -1,7 +1,8 @@
 -- Turm-Show Adventskerzen
 -- Ablauf pro Zeitfenster: Intro (einmal) -> Loop (nahtlos, bis Fensterende) -> Outro (einmal) -> schwarz.
 -- Welcher Kerzen-Satz (K1..K4) laeuft und wann, entscheidet der Dienst "service".
--- Er meldet dem Node nur eine Zahl: 0 = keine Show, 1..4 = Show mit Satz K1..K4.
+-- Er meldet dem Node den Ablaufplan (Satz, Start- und Endzeit, Filmlaengen) und die Uhrzeit.
+-- Mehrere Tuerme laufen dadurch synchron, ohne miteinander zu reden (siehe "Synchronisation").
 -- Optional: Vier-Ecken-Korrektur (Corner Pin) fuer die schraege Projektion auf den Turm.
 
 gl.setup(NATIVE_WIDTH, NATIVE_HEIGHT)
@@ -80,7 +81,7 @@ local pruefraster = resource.load_image("pruefraster.png")
 -- Einstellungen
 ----------------------------------------------------------------------------
 local fade = 1.0          -- Ueberblendung in Sekunden
-local loop_len = 0        -- Laenge des Loop-Films in Sekunden (0 = Outro sofort, mit Ueberblendung)
+local cut_at_loop_end = false -- true: Outro am Loop-Ende hart schneiden, false: bei Endzeit ueberblenden
 local rotation = 0
 local corner = false
 local use_snapshot = false
@@ -88,28 +89,53 @@ local anzeige = "play"    -- play | measure | check | both
 local sets = {}           -- sets[n] = {intro = file|nil, loop = file|nil, outro = file|nil}
 local sets_sig = nil
 
-local want = 0            -- vom Dienst: 0 = keine Show, 1..4 = Satz
+----------------------------------------------------------------------------
+-- Synchronisation
+----------------------------------------------------------------------------
+-- Alle Tuerme rechnen jeden Zeitpunkt aus derselben Systemuhr (NTP) und denselben Filmlaengen:
+--   Intro-Start      = T (Fensterbeginn)
+--   Loop-Durchgang k = T + Intro-Laenge + k * Loop-Laenge
+--   Outro            = erste Loop-Grenze ab Endzeit E (bzw. genau E beim Ueberblenden)
+-- Jeder Loop-Durchgang ist ein eigener, vorgeladener Film, der exakt an seiner Grenze startet.
+-- So summieren sich kleine Abweichungen des Videodecoders nicht ueber den Abend auf.
+local TOL = 0.1           -- so viele Sekunden zu spaet darf ein Start noch erfolgen, sonst naechste Grenze
+local PRELOAD = 10        -- so viele Sekunden vor dem Start wird ein Film pausiert vorgeladen
+
+-- Vom Dienst: Ablaufplan und Uhrzeit
+local show = {n = 0, T = 0, E = 0, li = 0, ll = 0, open = false}
+local clock_off = nil     -- Unix-Zeit minus sys.now()
+
+local function wall(now)
+    return now + clock_off
+end
 
 ----------------------------------------------------------------------------
 -- Wiedergabe-Zustand
 ----------------------------------------------------------------------------
--- idle -> intro -> loop -> ending -> outro -> idle
--- (ohne Intro direkt idle -> loop, ohne Outro loop -> fadeout -> idle)
+-- idle -> intro -> loop -> outro -> idle   (ohne Outro: loop -> fadeout -> idle)
+-- Abbruch ausserhalb des Plans (Satz gewechselt, Betriebsart umgestellt): ending -> outro/fadeout
 local state = "idle"
-local set_idx = 0
+local set_idx, run_T = 0, nil
 local cur, nxt, prev = nil, nil, nil
+local nxt_kind, nxt_at = nil, nil   -- was in nxt vorgeladen ist und wann es startet
+local skip_until = 0                -- verpasste Startzeit: erst danach neu suchen
+local loop_base, loop_k = 0, 0      -- Beginn Loop-Durchgang 0 (Unix-Zeit), laufender Durchgang
 local fade_start, fade_len = 0, 0
-local loop_t0 = 0
-local switch_at = 0
 
 local function dispose(obj)
     if obj then obj:dispose() end
 end
 
+local function drop_nxt()
+    dispose(nxt)
+    nxt, nxt_kind, nxt_at = nil, nil, nil
+end
+
 local function reset()
-    dispose(cur); dispose(nxt); dispose(prev)
-    cur, nxt, prev = nil, nil, nil
-    state, set_idx = "idle", 0
+    drop_nxt()
+    dispose(cur); dispose(prev)
+    cur, prev = nil, nil
+    state, set_idx, run_T = "idle", 0, nil
 end
 
 local function load(file, looped, paused)
@@ -149,14 +175,34 @@ local function bring_front(obj, len, now)
 end
 
 util.data_mapper{
-    prog = function(value)
-        want = tonumber(value) or 0
+    show = function(value)
+        local f = {}
+        for x in (value .. ","):gmatch("([^,]*),") do
+            f[#f + 1] = tonumber(x) or 0
+        end
+        show = {
+            n = f[1] or 0, T = f[2] or 0, E = f[3] or 0,
+            li = f[4] or 0, ll = f[5] or 0, open = (f[6] or 0) > 0,
+        }
+    end,
+    clock = function(value)
+        local t = tonumber(value)
+        if not t then return end
+        -- Die Meldung kommt immer etwas verspaetet an; der groesste Wert ist der genaueste.
+        local o = t - sys.now()
+        if not clock_off or math.abs(o - clock_off) > 0.5 then
+            clock_off = o
+        elseif o > clock_off then
+            clock_off = o
+        else
+            clock_off = clock_off + (o - clock_off) * 0.02
+        end
     end,
 }
 
 util.json_watch("config.json", function(c)
     fade = math.max(0, tonumber(c.fade) or 1.0)
-    loop_len = math.max(0, tonumber(c.loop_length) or 0)
+    cut_at_loop_end = (tonumber(c.loop_length) or 0) > 0
     rotation = tonumber(c.rotation) or 0
     corner = c.corner and true or false
     use_snapshot = c.snapshot and true or false
@@ -195,37 +241,58 @@ end)
 ----------------------------------------------------------------------------
 -- Ablaufsteuerung
 ----------------------------------------------------------------------------
-local function begin_show(n, now)
-    local s = sets[n]
-    set_idx = n
-    if s.intro then
-        cur = load(s.intro, false, false)
-        nxt = load(s.loop, true, true)     -- Loop pausiert vorladen, startet nahtlos nach dem Intro
-        fade_start, fade_len = now, 0
-        state = "intro"
-    else
-        cur = load(s.loop, true, false)
-        fade_start, fade_len = now, fade   -- ohne Intro sanft einblenden
-        loop_t0 = now
-        state = "loop"
-    end
+local function synced()
+    return show.ll > 0
 end
 
-local function begin_end(now)
+-- Beginn des Loops (Durchgang 0) fuer den aktuellen Plan
+local function plan_base(s)
+    return show.T + (s.intro and show.li or 0)
+end
+
+-- Zeitpunkt (Unix-Zeit), zu dem das Outro bzw. die Ausblendung beginnt
+local function outro_time(s, base)
+    if show.E <= 0 then return math.huge end
+    if cut_at_loop_end and synced() and s.outro then
+        local k = math.max(0, math.ceil((show.E - base) / show.ll - 1e-6))
+        return base + k * show.ll
+    end
+    return show.E
+end
+
+-- Naechster moeglicher Einstieg: "intro" zur Startzeit oder "loop" an der naechsten Loop-Grenze
+local function next_entry(w)
+    local s = sets[show.n]
+    local base = plan_base(s)
+    local stop = outro_time(s, base)
+    w = math.max(w, skip_until)
+    if s.intro and w <= show.T + TOL then
+        return "intro", show.T, base
+    end
+    if synced() then
+        local k = math.max(0, math.ceil((w - TOL - base) / show.ll))
+        local at = base + k * show.ll
+        if at < stop then return "loop", at, base end
+        return nil
+    end
+    -- Loop-Laenge unbekannt: nicht synchron, sofort beginnen
+    if w < stop then return "loop", math.max(w, base), base end
+    return nil
+end
+
+local function plan_changed()
+    return show.n ~= set_idx or run_T == nil or math.abs(show.T - run_T) > 0.001
+end
+
+-- Abbruch ausserhalb des Plans: sofort ins Outro ueberblenden bzw. ausblenden
+local function begin_abort(now)
+    drop_nxt()
     local s = sets[set_idx]
     if s and s.outro then
-        nxt = load(s.outro, false, true)
-        if loop_len > 0 then
-            -- bis zum naechsten Loop-Ende weiterlaufen, dann hart schneiden
-            local n = math.max(1, math.ceil((now - loop_t0) / loop_len))
-            switch_at = loop_t0 + n * loop_len
-            if switch_at - now < 1.0 then switch_at = switch_at + loop_len end
-        else
-            switch_at = now
-        end
+        nxt, nxt_kind = load(s.outro, false, true), "outro"
         state = "ending"
     else
-        bring_front(nil, fade, now)          -- ohne Outro ausblenden
+        bring_front(nil, fade, now)
         state = "fadeout"
     end
 end
@@ -235,32 +302,122 @@ local function tick(now)
         dispose(prev)
         prev = nil
     end
+    if not clock_off then return end
+    local w = wall(now)
 
     if state == "idle" then
-        if want > 0 and sets[want] and sets[want].loop then
-            begin_show(want, now)
+        local s = sets[show.n]
+        if show.n == 0 or not s or not s.loop then
+            drop_nxt()
+            return
+        end
+        local kind, at, base = next_entry(w)
+        if not kind then
+            drop_nxt()
+            return
+        end
+        if nxt and (nxt_kind ~= kind or math.abs(nxt_at - at) > 0.001) then
+            drop_nxt()
+        end
+        if not nxt and at - w <= PRELOAD then
+            if kind == "intro" then
+                nxt = load(s.intro, false, true)
+            else
+                nxt = load(s.loop, not synced(), true)
+            end
+            nxt_kind, nxt_at = kind, at
+        end
+        if nxt and w >= at then
+            if show.open and ready(nxt) and w - at <= TOL then
+                set_idx, run_T, loop_base = show.n, show.T, base
+                start(nxt)
+                if kind == "intro" then
+                    bring_front(nxt, 0, now)
+                    state = "intro"
+                else
+                    bring_front(nxt, fade, now)    -- Loop sanft einblenden
+                    loop_k = synced() and math.floor((at - base) / show.ll + 0.5) or 0
+                    if not synced() then loop_base = w end
+                    state = "loop"
+                end
+                nxt, nxt_kind, nxt_at = nil, nil, nil
+            else
+                -- verpasst (Film nicht geladen oder Shutter noch zu): naechste Loop-Grenze
+                skip_until = at + TOL + 0.001
+                drop_nxt()
+            end
         end
 
     elseif state == "intro" then
-        if done(cur) and ready(nxt) then
+        if plan_changed() then return begin_abort(now) end
+        local s = sets[set_idx]
+        if not nxt then
+            nxt, nxt_kind = load(s.loop, not synced(), true), "loop"
+        end
+        local due
+        if show.li > 0 then
+            due = w >= loop_base
+        else
+            due = done(cur)                     -- Intro-Laenge unbekannt: nach Filmende
+        end
+        if due and ready(nxt) then
             start(nxt)
-            dispose(cur)
-            cur, nxt = nxt, nil
-            fade_start, fade_len = now, 0
-            loop_t0 = now
+            bring_front(nxt, 0, now)
+            nxt, nxt_kind = nil, nil
+            if show.li <= 0 then loop_base = w end
+            loop_k = 0
             state = "loop"
         end
 
     elseif state == "loop" then
-        if want ~= set_idx then
-            begin_end(now)
+        if plan_changed() then return begin_abort(now) end
+        local s = sets[set_idx]
+        local stop = outro_time(s, loop_base)
+        local nb = synced() and (loop_base + (loop_k + 1) * show.ll) or math.huge
+        local kind, at
+        if stop <= nb then
+            kind, at = "outro", stop
+        else
+            kind, at = "loop", nb
+        end
+        if nxt and nxt_kind ~= kind then drop_nxt() end
+
+        if kind == "outro" then
+            if s.outro and not nxt and at - w <= PRELOAD then
+                nxt, nxt_kind = load(s.outro, false, true), "outro"
+            end
+            if w >= at then
+                if not s.outro then
+                    bring_front(nil, fade, now)
+                    state = "fadeout"
+                elseif ready(nxt) then
+                    start(nxt)
+                    bring_front(nxt, cut_at_loop_end and 0 or fade, now)
+                    nxt, nxt_kind = nil, nil
+                    state = "outro"
+                end
+            end
+        else
+            if not nxt and at - w <= PRELOAD then
+                nxt, nxt_kind = load(s.loop, false, true), "loop"
+            end
+            if w >= at then
+                if ready(nxt) then
+                    start(nxt)
+                    bring_front(nxt, 0, now)    -- harter Schnitt an der Loop-Grenze
+                    nxt, nxt_kind = nil, nil
+                else
+                    drop_nxt()                  -- nicht rechtzeitig geladen: Durchgang auslassen
+                end
+                loop_k = loop_k + 1
+            end
         end
 
     elseif state == "ending" then
-        if now >= switch_at and ready(nxt) then
+        if ready(nxt) then
             start(nxt)
-            bring_front(nxt, loop_len > 0 and 0 or fade, now)
-            nxt = nil
+            bring_front(nxt, fade, now)
+            nxt, nxt_kind = nil, nil
             state = "outro"
         end
 
@@ -268,12 +425,12 @@ local function tick(now)
         if done(cur) then
             dispose(cur); dispose(prev)
             cur, prev = nil, nil
-            state, set_idx = "idle", 0
+            state, set_idx, run_T = "idle", 0, nil
         end
 
     elseif state == "fadeout" then
         if not prev then
-            state, set_idx = "idle", 0
+            state, set_idx, run_T = "idle", 0, nil
         end
     end
 end

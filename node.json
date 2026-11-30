@@ -108,7 +108,7 @@
             "default": "2026-12-24"
         },
         {
-            "title": "Morgen: Start",
+            "title": "Morgen: Start (Intro beginnt exakt, auf allen Tuermen gleich)",
             "name": "m_start",
             "type": "string",
             "default": "06:00"
@@ -120,7 +120,7 @@
             "default": "08:00"
         },
         {
-            "title": "Abend: Start",
+            "title": "Abend: Start (Intro beginnt exakt, auf allen Tuermen gleich)",
             "name": "a_start",
             "type": "string",
             "default": "16:45"
@@ -338,7 +338,7 @@
             "default": 1.0
         },
         {
-            "title": "Laenge Loop-Film in Sek. (0 = Outro sofort, sonst am Loop-Ende schneiden)",
+            "title": "Outro am Loop-Ende schneiden: Loop-Laenge in s (0 = Outro bei Endzeit ueberblenden)",
             "name": "loop_length",
             "type": "float",
             "default": 0
@@ -372,7 +372,7 @@
             "default": 20
         },
         {
-            "title": "Wartezeit nach Shutter offen bis Filmstart (Sekunden)",
+            "title": "Wartezeit Shutter offen bis Filmfreigabe (s); Shutter oeffnet 3 s + Wartezeit vor Start",
             "name": "shutter_wait",
             "type": "float",
             "default": 1.0

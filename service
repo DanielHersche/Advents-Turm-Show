@@ -9,13 +9,19 @@
 #
 # Zeitlicher Ablauf je Zeitfenster (Beispiel Abend 16:45-22:00, Vorlauf 60 s, Outro 20 s, Nachlauf 120 s):
 #   16:44:00  Shutter zu, Beamer aus dem Standby holen, Beamer waermt hinter geschlossenem Shutter auf
-#   16:45:00  sobald der Beamer bereit ist: Shutter oeffnen, kurz warten, dann Film freigeben (Intro, Loop)
+#   16:44:56  Shutter oeffnen (Vorlauf Shutter: 3 s + Wartezeit), Bild noch schwarz
+#   16:45:00  Intro startet exakt nach Systemuhr (NTP), auf allen Tuermen gleichzeitig, danach der Loop
 #   22:00:00  Outro startet (bzw. am naechsten Loop-Ende, siehe node.lua)
 #   22:00:22  Shutter zu (Outro-Dauer + 2 s Reserve)
 #   22:02:00  Beamer in den Standby (Shutter bleibt zu)
 #
+# Synchronisation mehrerer Tuerme: Die Geraete reden nicht miteinander. Jedes rechnet alle
+# Zeitpunkte (Intro-Start, jeder Loop-Durchgang, Outro) aus derselben Systemuhr (NTP) und
+# derselben Filmlaenge. Der Dienst schickt dem Node dafuer die Uhrzeit ("clock") und den
+# Ablaufplan ("show"): Satz, Startzeit, Endzeit, Intro-Laenge, Loop-Laenge, Freigabe.
+#
 # Laeuft unter Python 2.7 (info-beamer), ist aber auch mit Python 3 lauffaehig (fuer Tests am PC).
-import os, sys, json, time, socket, hashlib
+import os, sys, json, time, socket, hashlib, struct
 from datetime import datetime, timedelta, date
 
 try:
@@ -28,6 +34,8 @@ SHUTTER_MARGIN = 2        # Sekunden Reserve nach dem Outro, bevor der Shutter s
 MIN_CLOSED_BEFORE_OFF = 3 # Shutter mindestens so lange zu, bevor Standby gesendet wird
 POLL_SLOW = 30            # Beamer-Abfrage, wenn alles stimmt
 POLL_FAST = 2             # Beamer-Abfrage, solange der Sollzustand noch nicht erreicht ist
+SHUTTER_LEAD = 3          # Shutter oeffnet so viele Sekunden (plus Wartezeit) vor dem Filmstart
+NEAR_EDGE = 6             # so nahe an einem Schaltzeitpunkt arbeitet der Dienst im 0,2-s-Takt
 
 
 def log(msg):
@@ -84,24 +92,139 @@ def _last_sunday(year, month):
     return d - timedelta(days=(d.weekday() + 1) % 7)
 
 
-def zurich_now_fallback():
+def zurich_from_utc(utc):
     """Mitteleuropaeische Zeit ohne pytz: MEZ, MESZ vom letzten Maerz- bis zum letzten Oktobersonntag (01:00 UTC)."""
-    utc = datetime.utcnow()
     start = datetime.combine(_last_sunday(utc.year, 3), datetime.min.time()) + timedelta(hours=1)
     end = datetime.combine(_last_sunday(utc.year, 10), datetime.min.time()) + timedelta(hours=1)
     offset = 2 if start <= utc < end else 1
     return utc + timedelta(hours=offset)
 
 
-def local_now(config):
+def local_from_epoch(config, t):
+    utc = datetime.utcfromtimestamp(t)
     tzname = (config.get("__metadata") or {}).get("timezone") or "Europe/Zurich"
     if pytz is not None:
         try:
             tz = pytz.timezone(tzname)
         except Exception:
             tz = pytz.timezone("Europe/Zurich")
-        return pytz.utc.localize(datetime.utcnow()).astimezone(tz).replace(tzinfo=None)
-    return zurich_now_fallback()
+        return pytz.utc.localize(utc).astimezone(tz).replace(tzinfo=None)
+    return zurich_from_utc(utc)
+
+
+def clock_now(config):
+    """-> (Unix-Zeit, lokale Zeit, Unix-Zeit der lokalen Mitternacht) aus EINER Zeitmessung."""
+    t = time.time()
+    local = local_from_epoch(config, t)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return t, local, t - (local - midnight).total_seconds()
+
+
+def local_now(config):
+    return local_from_epoch(config, time.time())
+
+
+# --- Filmlaengen aus der Videodatei (MP4/MOV) ---------------------------------
+
+def _boxes(f, start, end):
+    """Boxen (Atome) einer MP4-Datei zwischen start und end: (typ, inhalt_start, box_ende)."""
+    pos = start
+    while pos + 8 <= end:
+        f.seek(pos)
+        head = f.read(8)
+        if len(head) < 8:
+            return
+        size, typ = struct.unpack(">I4s", head)
+        hdr = 8
+        if size == 1:
+            size = struct.unpack(">Q", f.read(8))[0]
+            hdr = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr:
+            return
+        yield typ, pos + hdr, pos + size
+        pos += size
+
+
+def _find(f, start, end, typ):
+    for t, a, b in _boxes(f, start, end):
+        if t == typ:
+            return a, b
+    return None
+
+
+def _timed_header(f, pos):
+    """mvhd/mdhd lesen -> Dauer in Sekunden."""
+    f.seek(pos)
+    version = struct.unpack(">B", f.read(1))[0]
+    if version == 1:
+        f.seek(pos + 4 + 16)
+        scale, dur = struct.unpack(">IQ", f.read(12))
+    else:
+        f.seek(pos + 4 + 8)
+        scale, dur = struct.unpack(">II", f.read(8))
+    return float(dur) / scale if scale else None
+
+
+def video_duration(path):
+    """Laenge der Videospur in Sekunden, oder None, wenn die Datei kein MP4/MOV ist."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            moov = _find(f, 0, size, b"moov")
+            if not moov:
+                return None
+            for t, a, b in _boxes(f, moov[0], moov[1]):
+                if t != b"trak":
+                    continue
+                mdia = _find(f, a, b, b"mdia")
+                if not mdia:
+                    continue
+                hdlr = _find(f, mdia[0], mdia[1], b"hdlr")
+                mdhd = _find(f, mdia[0], mdia[1], b"mdhd")
+                if hdlr and mdhd:
+                    f.seek(hdlr[0] + 8)
+                    if f.read(4) == b"vide":
+                        return _timed_header(f, mdhd[0])
+            mvhd = _find(f, moov[0], moov[1], b"mvhd")
+            return _timed_header(f, mvhd[0]) if mvhd else None
+    except Exception as err:
+        log("Filmlaenge von %s nicht lesbar: %s" % (path, err))
+        return None
+
+
+_dur_cache = {}
+
+
+def film_length(config, key):
+    """Laenge des Films im Feld key (z.B. 'k1_loop') in Sekunden; 0 = kein Film, None = unbekannt."""
+    r = config.get(key)
+    if not (isinstance(r, dict) and r.get("type") == "video" and r.get("asset_name")):
+        return 0.0
+    name = r["asset_name"]
+    try:
+        st = os.stat(name)
+        sig = (name, st.st_size, st.st_mtime)
+    except Exception:
+        return None
+    if sig not in _dur_cache:
+        _dur_cache[sig] = video_duration(name)
+        log("Filmlaenge %s (%s): %s" % (key, name, "%.3f s" % _dur_cache[sig]
+                                         if _dur_cache[sig] else "unbekannt"))
+    return _dur_cache[sig]
+
+
+def set_lengths(config, n):
+    """-> (intro, loop) in Sekunden fuer Satz n. 0 = nicht vorhanden bzw. unbekannt."""
+    if not n:
+        return 0.0, 0.0
+    intro = film_length(config, "k%d_intro" % n) or 0.0
+    loop = film_length(config, "k%d_loop" % n)
+    if not loop:
+        loop = max(0.0, num(config, "loop_length", 0))
+    return intro, loop
 
 
 # --- Kalender ----------------------------------------------------------------
@@ -140,17 +263,19 @@ def shutter_close_delay(config, n):
     Ohne Outro: der Loop wird sofort ausgeblendet -> nur Ueberblendung + Reserve."""
     if n and has_outro(config, n):
         delay = max(0.0, num(config, "outro_len", 20)) + SHUTTER_MARGIN
-        loop_len = num(config, "loop_length", 0)
-        if loop_len > 0:
-            delay += loop_len
+        if num(config, "loop_length", 0) > 0:
+            delay += set_lengths(config, n)[1]
     else:
         delay = max(0.0, num(config, "fade", 1.0)) + SHUTTER_MARGIN
     return int(round(delay))
 
 
 def plan(config, now):
-    """-> (prog, beamer_an, shutter_offen, beschreibung)
-    prog 0 = keine Show, 1..4 = Show mit Satz K1..K4"""
+    """-> (prog, beamer_an, shutter_offen, beschreibung, fenster)
+    prog 0 = keine Show, 1..4 = Show mit Satz K1..K4. Die Show wird schon ab dem Vorlauf
+    angekuendigt, damit der Node den Film rechtzeitig vorladen kann; wann genau er startet und
+    wann das Outro kommt, rechnet der Node aus Fensterbeginn und -ende.
+    fenster = (beginn, ende) in Sekunden seit Mitternacht, None im Dauerbetrieb und beim Einmessen."""
     betrieb = config.get("betrieb", "auto")
     anzeige = config.get("anzeige", "play")
     try:
@@ -160,38 +285,58 @@ def plan(config, now):
 
     # "Beamer immer im Standby" hat Vorrang vor allem anderen, auch vor dem Einmessen
     if betrieb == "aus":
-        return 0, False, False, "Beamer immer im Standby"
+        return 0, False, False, "Beamer immer im Standby", None
     if anzeige != "play":
-        return test_set, True, True, "Einmessen (%s), Satz K%d" % (anzeige, test_set)
+        return test_set, True, True, "Einmessen (%s), Satz K%d" % (anzeige, test_set), None
     if betrieb == "an":
-        return test_set, True, True, "Dauerbetrieb, Satz K%d" % test_set
+        return test_set, True, True, "Dauerbetrieb, Satz K%d" % test_set, None
 
     vor = int(num(config, "vorlauf", 60))
     nach = int(num(config, "nachlauf", 120))
-    sec = now.hour * 3600 + now.minute * 60 + now.second
+    lead = SHUTTER_LEAD + max(0.0, num(config, "shutter_wait", 1.0))
+    sec = now.hour * 3600 + now.minute * 60 + now.second + now.microsecond / 1e6
     n = active_set(config, now.date())
     close = shutter_close_delay(config, n)
-    prog, beamer, shutter = 0, False, False
+    prog, beamer, shutter, win = 0, False, False, None
     if n:
         for a, b in windows(config):
-            if a <= sec < b:
-                prog = n
-            if a <= sec < b + close:
+            if a - max(vor, lead) <= sec < b + close:
+                prog, win = n, (a, b)
+            if a - lead <= sec < b + close:
                 shutter = True
             # Standby erst, wenn der Shutter schon eine Weile zu ist
             if a - vor <= sec < max(b + nach, b + close + MIN_CLOSED_BEFORE_OFF):
                 beamer = True
-    if prog:
+    if win and win[0] <= sec < win[1]:
         text = "Show K%d" % prog
+    elif win and sec < win[0]:
+        text = "Vorlauf, Film K%d startet um %s" % (prog, hms(win[0]))
     elif shutter:
         text = "Outro (Shutter offen)"
     elif beamer:
-        text = "Vor-/Nachlauf (Beamer an, Shutter zu)"
+        text = "Nachlauf (Beamer an, Shutter zu)"
     elif n:
         text = "Showtag K%d, ausserhalb der Zeitfenster" % n
     else:
         text = "kein Showtag"
-    return prog, beamer, shutter, text
+    return prog, beamer, shutter, text, win
+
+
+def hms(sec):
+    sec = int(sec)
+    return "%02d:%02d:%02d" % (sec // 3600, sec // 60 % 60, sec % 60)
+
+
+def near_edge(config, now):
+    """Liegt gerade ein Schaltzeitpunkt (Beamer, Shutter, Filmstart, Fensterende) in der Naehe?"""
+    sec = now.hour * 3600 + now.minute * 60 + now.second
+    vor = num(config, "vorlauf", 60)
+    lead = SHUTTER_LEAD + max(0.0, num(config, "shutter_wait", 1.0))
+    for a, b in windows(config):
+        for edge in (a - vor, a - lead, a, b):
+            if -1 <= edge - sec <= NEAR_EDGE:
+                return True
+    return False
 
 
 # --- Ausgaenge ---------------------------------------------------------------
@@ -364,27 +509,33 @@ class Beamer(object):
 
 # --- Hauptschleife -----------------------------------------------------------
 
+def show_message(n, start, end, intro, loop, released):
+    """Ablaufplan fuer den Node: Satz, Startzeit, Endzeit (0 = offen), Intro-, Loop-Laenge, Freigabe."""
+    return "%d,%.3f,%.3f,%.3f,%.3f,%d" % (n, start, end, intro, loop, 1 if released else 0)
+
+
 def main():
-    node_send("prog", 0)
+    node_send("show", show_message(0, 0, 0, 0, 0, False))
     while time.time() < 1000000000:
         log("warte auf korrekte Systemzeit")
-        node_send("prog", 0)
+        node_send("show", show_message(0, 0, 0, 0, 0, False))
         time.sleep(5)
 
     beamer = Beamer()
-    last = (None, None, None)
+    last = (None, None, None, None)
     last_cfg = None
     last_cec = 0
     last_pjlink = 0
     pj_ok = False
     gate_since = None      # seit wann die Show laufen sollte, der Film aber noch wartet
     released_at = None     # ab wann der Film freigegeben ist (Shutter offen + Wartezeit)
-    sent_prog = None
+    gate_key = None        # fuer welche Show die Freigabe gilt
+    sent_state = None
 
     while True:
         config = load_config()
-        now = local_now(config)
-        prog, beamer_on, shutter_open, text = plan(config, now)
+        t, now, day0 = clock_now(config)
+        prog, beamer_on, shutter_open, text, win = plan(config, now)
 
         use_cec = config.get("cec", True)
         has_pj = bool(str(config.get("pjlink_ip", "") or "").strip())
@@ -393,7 +544,7 @@ def main():
                    config.get("betrieb"), config.get("anzeige"), use_shutter)
         cfg_changed = cfg_key != last_cfg
 
-        changed = (prog, beamer_on, shutter_open) != last
+        changed = (prog, beamer_on, shutter_open, text) != last
         if changed or cfg_changed:
             log("%s -> %s | Beamer soll %s sein, Shutter %s | CEC %s, PJLink %s" % (
                 now.strftime("%Y-%m-%d %H:%M:%S"), text,
@@ -434,35 +585,51 @@ def main():
             log("CEC: 'tv off' gesendet")
             last_cec = time.time()
 
-        # Film erst freigeben, wenn der Beamer bereit und der Shutter offen ist
-        out = prog
+        # Gemeinsamer Zeitplan: Startzeit = Fensterbeginn (bzw. Mitternacht im Dauerbetrieb und
+        # beim Einmessen), Endzeit = Fensterende. Alle Tuerme rechnen damit gleich.
+        if win:
+            show_start, show_end = day0 + win[0], day0 + win[1]
+        else:
+            show_start, show_end = day0, 0.0
+        intro_len, loop_len = set_lengths(config, prog)
+
+        # Freigabe: Der Film darf nur bei offenem Shutter beginnen. Ist der Shutter zur Startzeit
+        # noch zu, steigt der Node spaeter am naechsten Loop-Beginn ein, weiterhin synchron.
+        key = (prog, round(show_start, 3))
+        if key != gate_key or not prog:
+            gate_key = key
+            gate_since = released_at = None
+        released = bool(prog)
         if prog and use_shutter:
             if released_at is None:
                 if gate_since is None:
                     gate_since = time.time()
-                    log("Warte auf Beamer bereit und Shutter offen, dann startet der Film")
+                    log("Warte auf Beamer bereit und Shutter offen, dann ist der Film freigegeben")
                 if beamer.ready_and_open():
                     released_at = time.time() + max(0.0, num(config, "shutter_wait", 1.0))
-                elif time.time() - gate_since > num(config, "start_timeout", 120):
+                elif time.time() - max(gate_since, show_start) > num(config, "start_timeout", 120):
                     released_at = time.time()
                     log("WARNUNG: Shutter nach %d s nicht als offen bestaetigt - Film startet trotzdem"
                         % int(num(config, "start_timeout", 120)))
-            if released_at is None or time.time() < released_at:
-                out = 0
-        else:
-            gate_since = released_at = None
-        if prog == 0:
-            gate_since = released_at = None
+            released = released_at is not None and time.time() >= released_at
 
-        if out != sent_prog:
-            if out:
-                log("Film freigegeben: Satz K%d" % out)
-            sent_prog = out
-        node_send("prog", out)
+        state = (prog, released)
+        if state != sent_state:
+            if prog and released:
+                log("Film freigegeben: Satz K%d, Start %s, Intro %.3f s, Loop %.3f s%s" % (
+                    prog, local_from_epoch(config, show_start).strftime("%H:%M:%S") if win else "-",
+                    intro_len, loop_len,
+                    "" if loop_len else " (Loop-Laenge unbekannt: NICHT synchron!)"))
+            sent_state = state
+        node_send("show", show_message(prog, show_start, show_end, intro_len, loop_len, released))
+        node_send("clock", "%.3f" % time.time())
 
-        last = (prog, beamer_on, shutter_open)
+        last = (prog, beamer_on, shutter_open, text)
         last_cfg = cfg_key
-        time.sleep(0.5 if (released_at and time.time() < released_at) else 2)
+        if (released_at and time.time() < released_at) or near_edge(config, now) or (prog and not released):
+            time.sleep(0.2)
+        else:
+            time.sleep(1)
 
 
 if __name__ == "__main__":
