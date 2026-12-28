@@ -535,9 +535,9 @@ class Beamer(object):
 
 # --- Hauptschleife -----------------------------------------------------------
 
-def show_message(n, start, end, intro, loop, released):
-    """Ablaufplan fuer den Node: Satz, Startzeit, Endzeit (0 = offen), Intro-, Loop-Laenge, Freigabe."""
-    return "%d,%.3f,%.3f,%.3f,%.3f,%d" % (n, start, end, intro, loop, 1 if released else 0)
+def show_message(n, start, end, intro, loop, released, outro=0.0):
+    """Ablaufplan fuer den Node: Satz, Startzeit, Endzeit (0 = offen), Intro-, Loop-Laenge, Freigabe, Outro-Laenge."""
+    return "%d,%.3f,%.3f,%.3f,%.3f,%d,%.3f" % (n, start, end, intro, loop, 1 if released else 0, outro)
 
 
 def main():
@@ -618,6 +618,7 @@ def main():
         else:
             show_start, show_end = day0, 0.0
         intro_len, loop_len = set_lengths(config, prog)
+        outro_film = (film_length(config, "k%d_outro" % prog) or 0.0) if prog else 0.0
 
         # Freigabe: Der Film darf nur bei offenem Shutter beginnen. Ist der Shutter zur Startzeit
         # noch zu, steigt der Node spaeter am naechsten Loop-Beginn ein, weiterhin synchron.
@@ -647,7 +648,7 @@ def main():
                     intro_len, loop_len,
                     "" if loop_len else " (Loop-Laenge unbekannt: NICHT synchron!)"))
             sent_state = state
-        node_send("show", show_message(prog, show_start, show_end, intro_len, loop_len, released))
+        node_send("show", show_message(prog, show_start, show_end, intro_len, loop_len, released, outro_film))
         node_send("clock", "%.3f" % time.time())
 
         last = (prog, beamer_on, shutter_open, text)

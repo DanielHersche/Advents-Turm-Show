@@ -121,6 +121,7 @@ local nxt_kind, nxt_at = nil, nil   -- was in nxt vorgeladen ist und wann es sta
 local skip_until = 0                -- verpasste Startzeit: erst danach neu suchen
 local loop_base, loop_k = 0, 0      -- Beginn Loop-Durchgang 0 (Unix-Zeit), laufender Durchgang
 local fade_start, fade_len = 0, 0
+local outro_end = nil               -- Ende des laufenden Outros (Unix-Zeit), nil = unbekannt
 
 local function dispose(obj)
     if obj then obj:dispose() end
@@ -183,6 +184,7 @@ util.data_mapper{
         show = {
             n = f[1] or 0, T = f[2] or 0, E = f[3] or 0,
             li = f[4] or 0, ll = f[5] or 0, open = (f[6] or 0) > 0,
+            lo = f[7] or 0,
         }
     end,
     clock = function(value)
@@ -394,6 +396,7 @@ local function tick(now)
                     start(nxt)
                     bring_front(nxt, cut_at_loop_end and 0 or fade, now)
                     nxt, nxt_kind = nil, nil
+                    outro_end = (show.lo or 0) > 0 and at + show.lo or nil
                     state = "outro"
                 end
             end
@@ -418,11 +421,34 @@ local function tick(now)
             start(nxt)
             bring_front(nxt, fade, now)
             nxt, nxt_kind = nil, nil
+            outro_end = nil
             state = "outro"
         end
 
     elseif state == "outro" then
+        -- Laeuft nach dem Outro schon eine andere Show (z.B. Satzwechsel um Mitternacht), wird
+        -- deren Loop vorgeladen und am Ende des Outros (letzte 1.5 s) nahtlos eingeschnitten.
+        local s = sets[show.n]
+        if outro_end and show.n ~= 0 and s and s.loop and synced() and plan_changed() then
+            local base = plan_base(s)
+            local k = math.max(0, math.ceil((outro_end - 1.5 - base) / show.ll))
+            local at = base + k * show.ll
+            if at < outro_time(s, base) and at <= outro_end then
+                if not nxt and at - w <= PRELOAD and w < at then
+                    nxt, nxt_kind, nxt_at = load(s.loop, false, true), "loop", at
+                end
+                if nxt and w >= at and show.open and ready(nxt) then
+                    set_idx, run_T, loop_base, loop_k = show.n, show.T, base, k
+                    start(nxt)
+                    bring_front(nxt, 0, now)
+                    nxt, nxt_kind, nxt_at = nil, nil, nil
+                    state = "loop"
+                    return
+                end
+            end
+        end
         if done(cur) then
+            drop_nxt()
             dispose(cur); dispose(prev)
             cur, prev = nil, nil
             state, set_idx, run_T = "idle", 0, nil

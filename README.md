@@ -42,6 +42,7 @@ Die Pis reden nicht miteinander. Jeder rechnet alle Zeitpunkte aus der Systemuhr
 - **Outro** startet an der ersten Loop-Grenze nach der Endzeit (Loop-Länge > 0) bzw. exakt zur Endzeit mit Überblendung (Loop-Länge 0).
 - **Filmlängen** liest der Dienst selbst aus den MP4-/MOV-Dateien und schreibt sie ins Protokoll (`Filmlaenge k1_loop (…): 20.000 s`). Steht dort «unbekannt», wird die eingetragene Loop-Länge verwendet. Ist auch die 0, läuft der Turm **nicht** synchron (Warnung im Protokoll).
 - **Verspätet:** Ist der Shutter zur Startzeit noch nicht bestätigt offen, oder startet ein Pi mitten in der Show neu, steigt er am nächsten Loop-Beginn ein, wieder synchron. Das Intro fällt dann aus.
+- **Satzwechsel während des Outros** (z. B. Silvester um Mitternacht): Läuft nach dem Outro schon die Show eines anderen Satzes, wird deren Loop vorgeladen und am Ende des Outros nahtlos eingeschnitten. Voraussetzung: Eine Loop-Grenze liegt in den letzten 1,5 s des Outros.
 - **Dauerbetrieb und Einmessen:** Der Loop läuft im Raster ab Mitternacht. Der Film beginnt am nächsten Loop-Beginn, ohne Intro. So laufen auch Tests auf beiden Türmen synchron.
 
 Voraussetzungen:
