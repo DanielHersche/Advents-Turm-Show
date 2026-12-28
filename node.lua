@@ -217,10 +217,14 @@ util.json_watch("config.json", function(c)
     } or IDENT
 
     local new, sig = {}, {}
-    for n = 1, 4 do
+    -- Satz 5/6 = Sonderprogramm S1 (Silvester) vor und nach Mitternacht
+    local special = {[5] = {loop = "s1_loop", outro = "s1_outro"}, [6] = {loop = "s1_loop2"}}
+    for n = 1, 6 do
         local s = {}
         for _, part in ipairs{"intro", "loop", "outro"} do
-            local r = c["k" .. n .. "_" .. part]
+            local key = special[n] and special[n][part]
+            if not special[n] then key = "k" .. n .. "_" .. part end
+            local r = key and c[key]
             -- nur Videos zaehlen; das Platzhalterbild empty.png heisst "nicht gesetzt"
             if type(r) == "table" and r.type == "video" and r.asset_name then
                 s[part] = resource.open_file(r.asset_name)

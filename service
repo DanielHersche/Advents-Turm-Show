@@ -30,6 +30,10 @@ except Exception:
     pytz = None
 
 SET_KEYS = ("k1_start", "k2_start", "k3_start", "k4_start")
+# Satz 5/6 = Sonderprogramm S1 (Silvester): 5 = Loop vor Mitternacht + Outro (Countdown/Feuerwerk),
+# 6 = Loop nach Mitternacht. Eigene Zeiten mit Datum, unabhaengig vom Kalender K1..K4.
+SET_NAMES = {5: "S1 (vor Mitternacht)", 6: "S1 (nach Mitternacht)"}
+FILM_KEYS = {5: {"loop": "s1_loop", "outro": "s1_outro"}, 6: {"loop": "s1_loop2"}}
 SHUTTER_MARGIN = 2        # Sekunden Reserve nach dem Outro, bevor der Shutter schliesst
 MIN_CLOSED_BEFORE_OFF = 3 # Shutter mindestens so lange zu, bevor Standby gesendet wird
 POLL_SLOW = 30            # Beamer-Abfrage, wenn alles stimmt
@@ -216,12 +220,23 @@ def film_length(config, key):
     return _dur_cache[sig]
 
 
+def film_key(n, part):
+    """Feldname eines Films im Setup, z.B. 'k1_loop' oder 's1_outro'."""
+    if n in FILM_KEYS:
+        return FILM_KEYS[n].get(part, "-")
+    return "k%d_%s" % (n, part)
+
+
+def set_name(n):
+    return SET_NAMES.get(n, "K%d" % n)
+
+
 def set_lengths(config, n):
     """-> (intro, loop) in Sekunden fuer Satz n. 0 = nicht vorhanden bzw. unbekannt."""
     if not n:
         return 0.0, 0.0
-    intro = film_length(config, "k%d_intro" % n) or 0.0
-    loop = film_length(config, "k%d_loop" % n)
+    intro = film_length(config, film_key(n, "intro")) or 0.0
+    loop = film_length(config, film_key(n, "loop"))
     if not loop:
         loop = max(0.0, num(config, "loop_length", 0))
     return intro, loop
@@ -277,9 +292,57 @@ def windows(config, day):
     return result
 
 
+def parse_datetime(value):
+    """'2026-12-31 22:00' -> datetime (oder None)."""
+    parts = str(value or "").strip().split()
+    if len(parts) != 2:
+        return None
+    d, t = parse_date(parts[0]), parse_hms(parts[1])
+    if d is None or t is None:
+        return None
+    return datetime.combine(d, datetime.min.time()) + timedelta(seconds=t)
+
+
+def special_times(config, now):
+    """Sonderprogramm S1 -> (Start, Outro-Beginn, Start zweiter Loop, Ende) in Sekunden seit der
+    Mitternacht von 'now' (negativ = gestern, ueber 86400 = morgen), oder None, wenn nicht aktiv.
+    Der zweite Loop rechnet ab der naechsten vollen Minute nach dem Outro-Beginn (Mitternacht)."""
+    if not config.get("s1_aktiv", False):
+        return None
+    a, b, e = [parse_datetime(config.get(k)) for k in ("s1_start", "s1_outro_start", "s1_end")]
+    if a is None or b is None or e is None or not a < b < e:
+        return None
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    a, b, e = [(x - midnight).total_seconds() for x in (a, b, e)]
+    return a, b, b + 60, e
+
+
+def plan_special(config, now):
+    """Wie plan(), aber fuer S1. None = S1 ist gerade nicht dran, es gilt der Kalender."""
+    times = special_times(config, now)
+    if not times:
+        return None
+    a, b, c, e = times
+    vor = num(config, "vorlauf", 60)
+    lead = SHUTTER_LEAD + max(0.0, num(config, "shutter_wait", 1.0))
+    close = e + max(0.0, num(config, "fade", 1.0)) + SHUTTER_MARGIN
+    off = max(e + num(config, "nachlauf", 120), close + MIN_CLOSED_BEFORE_OFF)
+    sec = (now - now.replace(hour=0, minute=0, second=0, microsecond=0)).total_seconds()
+    if not a - max(vor, lead) <= sec < off:
+        return None
+    shutter = a - lead <= sec < close
+    if sec < a:
+        return 5, True, shutter, "Vorlauf S1, Film startet um %s" % hms(a), (a, b)
+    if sec < c:
+        return 5, True, shutter, "S1 vor Mitternacht" if sec < b else "S1 Countdown", (a, b)
+    if sec < close:
+        return 6, True, shutter, "S1 nach Mitternacht", (c, e)
+    return 0, True, False, "Nachlauf S1 (Beamer an, Shutter zu)", None
+
+
 def has_outro(config, n):
     """Ist fuer Satz n ein Outro-Film hinterlegt? (empty.png = nicht gesetzt)"""
-    r = config.get("k%d_outro" % n)
+    r = config.get(film_key(n, "outro"))
     return isinstance(r, dict) and r.get("type") == "video"
 
 
@@ -313,9 +376,13 @@ def plan(config, now):
     if betrieb == "aus":
         return 0, False, False, "Beamer immer im Standby", None
     if anzeige != "play":
-        return test_set, True, True, "Einmessen (%s), Satz K%d" % (anzeige, test_set), None
+        return test_set, True, True, "Einmessen (%s), Satz %s" % (anzeige, set_name(test_set)), None
     if betrieb == "an":
-        return test_set, True, True, "Dauerbetrieb, Satz K%d" % test_set, None
+        return test_set, True, True, "Dauerbetrieb, Satz %s" % set_name(test_set), None
+
+    special = plan_special(config, now)
+    if special:
+        return special
 
     vor = int(num(config, "vorlauf", 60))
     nach = int(num(config, "nachlauf", 120))
@@ -349,7 +416,7 @@ def plan(config, now):
 
 
 def hms(sec):
-    sec = int(sec)
+    sec = int(sec) % 86400
     return "%02d:%02d:%02d" % (sec // 3600, sec // 60 % 60, sec % 60)
 
 
@@ -360,6 +427,11 @@ def near_edge(config, now):
     lead = SHUTTER_LEAD + max(0.0, num(config, "shutter_wait", 1.0))
     for a, b in windows(config, now.date()):
         for edge in (a - vor, a - lead, a, b):
+            if -1 <= edge - sec <= NEAR_EDGE:
+                return True
+    times = special_times(config, now)
+    if times:
+        for edge in (times[0] - vor, times[0] - lead) + times:
             if -1 <= edge - sec <= NEAR_EDGE:
                 return True
     return False
@@ -618,7 +690,7 @@ def main():
         else:
             show_start, show_end = day0, 0.0
         intro_len, loop_len = set_lengths(config, prog)
-        outro_film = (film_length(config, "k%d_outro" % prog) or 0.0) if prog else 0.0
+        outro_film = (film_length(config, film_key(prog, "outro")) or 0.0) if prog else 0.0
 
         # Freigabe: Der Film darf nur bei offenem Shutter beginnen. Ist der Shutter zur Startzeit
         # noch zu, steigt der Node spaeter am naechsten Loop-Beginn ein, weiterhin synchron.
@@ -643,8 +715,8 @@ def main():
         state = (prog, released)
         if state != sent_state:
             if prog and released:
-                log("Film freigegeben: Satz K%d, Start %s, Intro %.3f s, Loop %.3f s%s" % (
-                    prog, local_from_epoch(config, show_start).strftime("%H:%M:%S") if win else "-",
+                log("Film freigegeben: Satz %s, Start %s, Intro %.3f s, Loop %.3f s%s" % (
+                    set_name(prog), local_from_epoch(config, show_start).strftime("%H:%M:%S") if win else "-",
                     intro_len, loop_len,
                     "" if loop_len else " (Loop-Laenge unbekannt: NICHT synchron!)"))
             sent_state = state

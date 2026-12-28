@@ -46,6 +46,14 @@
                 [
                     4,
                     "K4 - vier Kerzen"
+                ],
+                [
+                    5,
+                    "S1 - Silvester vor Mitternacht"
+                ],
+                [
+                    6,
+                    "S1 - Silvester nach Mitternacht"
                 ]
             ]
         },
@@ -321,6 +329,79 @@
         {
             "title": "K4 Outro (einmal beim Ausschalten)",
             "name": "k4_outro",
+            "type": "resource",
+            "valid": [
+                "video",
+                "image"
+            ],
+            "default": "empty.png",
+            "features": [
+                "h264",
+                "hevc",
+                "image2k"
+            ]
+        },
+        {
+            "title": "S1 Silvester (eigene Zeiten, unabhaengig vom Kalender K1-K4)",
+            "type": "section"
+        },
+        {
+            "title": "S1 aktiv",
+            "name": "s1_aktiv",
+            "type": "boolean",
+            "default": false
+        },
+        {
+            "title": "S1 Start (Datum Zeit)",
+            "name": "s1_start",
+            "type": "string",
+            "default": "2026-12-31 22:00"
+        },
+        {
+            "title": "S1 Countdown beginnt (Datum Zeit, 60 s vor Mitternacht)",
+            "name": "s1_outro_start",
+            "type": "string",
+            "default": "2026-12-31 23:59"
+        },
+        {
+            "title": "S1 Ende (Datum Zeit)",
+            "name": "s1_end",
+            "type": "string",
+            "default": "2027-01-01 02:00"
+        },
+        {
+            "title": "S1 Loop vor Mitternacht (Bye Bye 2026)",
+            "name": "s1_loop",
+            "type": "resource",
+            "valid": [
+                "video",
+                "image"
+            ],
+            "default": "empty.png",
+            "features": [
+                "h264",
+                "hevc",
+                "image2k"
+            ]
+        },
+        {
+            "title": "S1 Countdown und Feuerwerk (einmal)",
+            "name": "s1_outro",
+            "type": "resource",
+            "valid": [
+                "video",
+                "image"
+            ],
+            "default": "empty.png",
+            "features": [
+                "h264",
+                "hevc",
+                "image2k"
+            ]
+        },
+        {
+            "title": "S1 Loop nach Mitternacht (Es guets Neus)",
+            "name": "s1_loop2",
             "type": "resource",
             "valid": [
                 "video",
